@@ -1,9 +1,11 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::Sender;
+use smol::Task;
 use smol::lock::Mutex;
 use smol_timeout::TimeoutExt;
 
@@ -18,9 +20,18 @@ use crate::{App, Response, Volume};
 
 use super::{Client, Error, Payload};
 
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct Session {
+    client: Client,
+    closed: async_channel::Receiver<()>,
+    _task: Task<()>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Receiver {
-    client: Arc<Mutex<Option<Client>>>,
+    session: Arc<Mutex<Option<Session>>>,
     platform: App,
 
     // Ids for request messages which get incremented
@@ -32,7 +43,7 @@ pub struct Receiver {
 impl Receiver {
     pub fn new() -> Self {
         Self {
-            client: Arc::default(),
+            session: Arc::default(),
             platform: App::receiver(),
             request_id: Arc::default(),
             requests: Arc::default(),
@@ -41,44 +52,38 @@ impl Receiver {
     }
 
     pub async fn connect(&self, addr: IpAddr) -> Result<(), Error> {
-        self.connect_with_port(addr, 8009).await
+        self.connect_with_socket_addr(SocketAddr::new(addr, 8009)).await
     }
 
-    pub async fn connect_with_port(&self, addr: IpAddr, port: u16) -> Result<(), Error> {
-        let client = Client::connect_with_port(addr, port).await?;
-        self.client.lock().await.replace(client.clone());
+    pub async fn connect_with_socket_addr(&self, addr: SocketAddr) -> Result<(), Error> {
+        let client = Client::connect_with_socket_addr(addr).await?;
+        let receiver_id = &self.platform.transport_id;
 
         // Establish virtual connection with cast receiver
-        self.send(&self.platform, Connection::Connect).await?;
+        client
+            .send(receiver_id.clone(), Connection::Connect, None)
+            .await?;
 
         // Ensure we're successfully connected by doing a ping <-> pong sequence
-        self.send(&self.platform, Heartbeat::Ping).await?;
+        client
+            .send(receiver_id.clone(), Heartbeat::Ping, None)
+            .await?;
         client.receive().await?;
 
-        // Spawn own task to receive messages from the receiver
-        let d = self.clone();
-        smol::spawn(async move {
-            loop {
-                if let Some(client) = d.client().await {
-                    match client.receive().await {
-                        Ok(response) => {
-                            if let Err(err) = d.process_response(response).await {
-                                warn!("Unable to process received message: {}", err)
-                            }
-                        }
-                        Err(err) => {
-                            error!("Unable to receive message: {}", err);
-                            d.disconnect().await;
-                            break;
-                        }
-                    }
-                } else {
-                    debug!("No client available, stop receiving.");
-                    break;
-                }
-            }
-        })
-        .detach();
+        // Gets closed as soon as the receive task ends or gets cancelled
+        let (closed_tx, closed) = async_channel::bounded(1);
+
+        let mut session = self.session.lock().await;
+        let task = smol::spawn(self.clone().receive_messages(
+            client.clone(),
+            closed.clone(),
+            closed_tx,
+        ));
+        *session = Some(Session {
+            client,
+            closed,
+            _task: task,
+        });
 
         Ok(())
     }
@@ -88,8 +93,7 @@ impl Receiver {
         // Try to close the virtual connection, but don't care about the result
         let _ = self.send(&self.platform, Connection::Close).await;
 
-        let mut client = self.client.lock().await;
-        *client = None;
+        *self.session.lock().await = None;
 
         // Reset requestId counter
         *self.request_id.lock().await = 0;
@@ -97,6 +101,19 @@ impl Receiver {
 
     pub async fn is_connected(&self) -> bool {
         self.client().await.is_some()
+    }
+
+    /// Waits until the current connection is closed
+    pub async fn closed(&self) {
+        let closed = self.session.lock().await.as_ref().map(|s| s.closed.clone());
+        if let Some(closed) = closed {
+            let _ = closed.recv().await;
+        }
+    }
+
+    pub async fn local_addr(&self) -> Result<SocketAddr, Error> {
+        let client = self.client().await.ok_or(Error::NoConnection)?;
+        Ok(client.local_addr())
     }
 
     /// Currently running applications
@@ -254,6 +271,50 @@ impl Receiver {
         response_rx.recv().await.map_err(|_| Error::NoResponse)
     }
 
+    async fn receive_messages(
+        self,
+        client: Client,
+        closed: async_channel::Receiver<()>,
+        _closed_tx: Sender<()>,
+    ) {
+        loop {
+            match self.receive_or_ping(&client).await {
+                Ok(response) => {
+                    if let Err(err) = self.process_response(response).await {
+                        warn!("Unable to process received message: {}", err)
+                    }
+                }
+                Err(err) => {
+                    error!("Unable to receive message: {}", err);
+                    break;
+                }
+            }
+        }
+
+        let mut session = self.session.lock().await;
+        if session
+            .as_ref()
+            .is_some_and(|s| s.closed.same_channel(&closed))
+        {
+            *session = None;
+        }
+    }
+
+    async fn receive_or_ping(&self, client: &Client) -> Result<Response, Error> {
+        let mut response = pin!(client.receive());
+        if let Some(response) = response.as_mut().timeout(HEARTBEAT_INTERVAL).await {
+            return response;
+        }
+
+        client
+            .send(self.platform.transport_id.clone(), Heartbeat::Ping, None)
+            .await?;
+        response
+            .timeout(HEARTBEAT_INTERVAL)
+            .await
+            .unwrap_or(Err(Error::ResponseTimeout))
+    }
+
     async fn process_response(&self, response: Response) -> Result<(), Error> {
         // Check if this payload is a response to a sent request
         if let Some(request_id) = response.request_id
@@ -278,7 +339,7 @@ impl Receiver {
     }
 
     async fn client(&self) -> Option<Client> {
-        self.client.lock().await.clone()
+        self.session.lock().await.as_ref().map(|s| s.client.clone())
     }
 }
 
