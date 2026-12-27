@@ -1,5 +1,5 @@
 use crate::namespace::{
-    connection::*, heartbeat::*, media::*, multizone::*, receiver::*, Custom, NamespaceUrn,
+    Custom, NamespaceUrn, connection::*, heartbeat::*, media::*, multizone::*, receiver::*,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
