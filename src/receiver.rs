@@ -25,7 +25,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 struct Session {
     client: Client,
-    closed: async_channel::Receiver<()>,
+    connections: HashMap<String, (Sender<()>, async_channel::Receiver<()>)>,
     _task: Task<()>,
 }
 
@@ -52,7 +52,8 @@ impl Receiver {
     }
 
     pub async fn connect(&self, addr: IpAddr) -> Result<(), Error> {
-        self.connect_with_socket_addr(SocketAddr::new(addr, 8009)).await
+        self.connect_with_socket_addr(SocketAddr::new(addr, 8009))
+            .await
     }
 
     pub async fn connect_with_socket_addr(&self, addr: SocketAddr) -> Result<(), Error> {
@@ -70,19 +71,11 @@ impl Receiver {
             .await?;
         client.receive().await?;
 
-        // Gets closed as soon as the receive task ends or gets cancelled
-        let (closed_tx, closed) = async_channel::bounded(1);
-
         let mut session = self.session.lock().await;
-        let task = smol::spawn(self.clone().receive_messages(
-            client.clone(),
-            closed.clone(),
-            closed_tx,
-        ));
         *session = Some(Session {
-            client,
-            closed,
-            _task: task,
+            client: client.clone(),
+            connections: HashMap::from([(receiver_id.clone(), async_channel::bounded(1))]),
+            _task: smol::spawn(self.clone().receive_messages(client)),
         });
 
         Ok(())
@@ -104,8 +97,20 @@ impl Receiver {
     }
 
     /// Waits until the current connection is closed
-    pub async fn closed(&self) {
-        let closed = self.session.lock().await.as_ref().map(|s| s.closed.clone());
+    pub async fn connection_closed(&self) {
+        self.app_closed(&self.platform).await;
+    }
+
+    /// Waits until an app launched with [`Receiver::launch_app`] is closed
+    pub async fn app_closed(&self, app: &App) {
+        let closed = self
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.connections.get(&app.transport_id))
+            .map(|(_, closed)| closed.clone());
+
         if let Some(closed) = closed {
             let _ = closed.recv().await;
         }
@@ -139,6 +144,13 @@ impl Receiver {
             {
                 for app in apps {
                     if app.app_id == app_id {
+                        if let Some(session) = self.session.lock().await.as_mut() {
+                            session
+                                .connections
+                                .entry(app.transport_id.clone())
+                                .or_insert_with(|| async_channel::bounded(1));
+                        }
+
                         // Establish new virtual connection to be able to send/receive app specific payloads
                         self.send(&app, Connection::Connect).await?;
                         return Ok(app);
@@ -271,12 +283,7 @@ impl Receiver {
         response_rx.recv().await.map_err(|_| Error::NoResponse)
     }
 
-    async fn receive_messages(
-        self,
-        client: Client,
-        closed: async_channel::Receiver<()>,
-        _closed_tx: Sender<()>,
-    ) {
+    async fn receive_messages(self, client: Client) {
         loop {
             match self.receive_or_ping(&client).await {
                 Ok(response) => {
@@ -294,7 +301,7 @@ impl Receiver {
         let mut session = self.session.lock().await;
         if session
             .as_ref()
-            .is_some_and(|s| s.closed.same_channel(&closed))
+            .is_some_and(|s| s.client.local_addr() == client.local_addr())
         {
             *session = None;
         }
@@ -328,6 +335,12 @@ impl Receiver {
 
         if let Payload::Heartbeat(Heartbeat::Ping) = &response.payload {
             self.send(&self.platform, Heartbeat::Pong).await?;
+        }
+
+        if let Payload::Connection(Connection::Close) = &response.payload
+            && let Some(session) = self.session.lock().await.as_mut()
+        {
+            session.connections.remove(&response.source_id);
         }
 
         let mut receivers = self.receivers.lock().await;

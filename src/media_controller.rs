@@ -33,6 +33,10 @@ impl MediaController {
         &self.app
     }
 
+    pub async fn closed(&self) {
+        self.receiver.app_closed(&self.app).await;
+    }
+
     pub async fn load<P: Into<LoadRequestData>>(&self, load_request: P) -> Result<(), Error> {
         let response = self
             .receiver
