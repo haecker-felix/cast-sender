@@ -29,6 +29,10 @@ impl MediaController {
         })
     }
 
+    pub fn app(&self) -> &App {
+        &self.app
+    }
+
     pub async fn load<P: Into<LoadRequestData>>(&self, load_request: P) -> Result<(), Error> {
         let response = self
             .receiver
