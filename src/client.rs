@@ -28,6 +28,7 @@ pub struct Response {
 pub struct Client {
     read_stream: Arc<Mutex<ReadHalf<TlsStream<TcpStream>>>>,
     write_stream: Arc<Mutex<WriteHalf<TlsStream<TcpStream>>>>,
+    local_addr: SocketAddr,
 }
 
 impl Client {
@@ -41,6 +42,7 @@ impl Client {
         // Casts devices are using self signed certs
         let tls_connector = TlsConnector::new().danger_accept_invalid_certs(true);
         let tcp_stream = TcpStream::connect(&addr).await?;
+        let local_addr = tcp_stream.local_addr()?;
 
         let tls_stream = tls_connector
             .connect(addr.ip().to_string(), tcp_stream.clone())
@@ -51,7 +53,12 @@ impl Client {
         Ok(Self {
             read_stream: Arc::new(Mutex::new(read_stream)),
             write_stream: Arc::new(Mutex::new(write_stream)),
+            local_addr,
         })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
     }
 
     pub async fn receive(&self) -> Result<Response, Error> {
