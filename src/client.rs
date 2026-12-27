@@ -33,12 +33,10 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(addr: IpAddr) -> Result<Self, Error> {
-        Self::connect_with_port(addr, 8009).await
+        Self::connect_with_socket_addr(SocketAddr::new(addr, 8009)).await
     }
 
-    pub async fn connect_with_port(addr: IpAddr, port: u16) -> Result<Self, Error> {
-        let addr = SocketAddr::new(addr, port);
-
+    pub async fn connect_with_socket_addr(addr: SocketAddr) -> Result<Self, Error> {
         // Casts devices are using self signed certs
         let tls_connector = TlsConnector::new().danger_accept_invalid_certs(true);
         let tcp_stream = TcpStream::connect(&addr).await?;
