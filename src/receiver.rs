@@ -41,7 +41,11 @@ impl Receiver {
     }
 
     pub async fn connect(&self, addr: IpAddr) -> Result<(), Error> {
-        let client = Client::connect(addr).await?;
+        self.connect_with_port(addr, 8009).await
+    }
+
+    pub async fn connect_with_port(&self, addr: IpAddr, port: u16) -> Result<(), Error> {
+        let client = Client::connect_with_port(addr, port).await?;
         self.client.lock().await.replace(client.clone());
 
         // Establish virtual connection with cast receiver
