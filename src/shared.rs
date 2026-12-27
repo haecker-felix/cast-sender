@@ -18,3 +18,12 @@ pub struct Image {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i32>,
 }
+
+impl Image {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ..Default::default()
+        }
+    }
+}
